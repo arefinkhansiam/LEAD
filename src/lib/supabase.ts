@@ -37,7 +37,19 @@ export async function invokeEdgeFunction<TInput, TOutput>(
         body: payload as Record<string, unknown>,
       });
       if (error) {
-        throw new Error(error.message || `Edge function ${functionName} failed`);
+        let detailedMessage = error.message || `Edge function ${functionName} failed`;
+        const ctx = (error as { context?: Response }).context;
+        if (ctx && typeof ctx.json === 'function') {
+          try {
+            const body = (await ctx.json()) as { error?: string; message?: string };
+            if (body?.error || body?.message) {
+              detailedMessage = body.error || body.message || detailedMessage;
+            }
+          } catch {
+            // ignore non-JSON body
+          }
+        }
+        throw new Error(detailedMessage);
       }
       if (!data) {
         throw new Error(`Empty response from ${functionName}`);

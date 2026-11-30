@@ -30,63 +30,149 @@ export function wrapUntrustedData(label: string, content: string): string {
   return `<<<UNTRUSTED_DATA:${label}>>>\n${sanitized}\n<<<END_UNTRUSTED_DATA:${label}>>>`;
 }
 
-interface ProviderConfig {
-  url: string;
-  apiKey: string;
-  model: string;
-  extraHeaders?: Record<string, string>;
-}
-
-function resolveProvider(requestedModel?: string): ProviderConfig {
-  const isRewrite = requestedModel === AI_MODELS.REWRITE;
-
-  const geminiKey = Deno.env.get('GEMINI_API_KEY');
-  if (geminiKey) {
-    return {
-      url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-      apiKey: geminiKey,
-      model: isRewrite ? 'gemini-2.5-flash-lite' : 'gemini-2.5-flash',
-    };
-  }
-
-  const groqKey = Deno.env.get('GROQ_API_KEY');
-  if (groqKey) {
-    return {
-      url: 'https://api.groq.com/openai/v1/chat/completions',
-      apiKey: groqKey,
-      model: isRewrite ? 'llama-3.1-8b-instant' : 'llama-3.3-70b-versatile',
-    };
-  }
-
-  const openRouterKey = Deno.env.get('OPENROUTER_API_KEY');
-  if (openRouterKey) {
-    return {
-      url: 'https://openrouter.ai/api/v1/chat/completions',
-      apiKey: openRouterKey,
-      model: 'meta-llama/llama-3.3-70b-instruct:free',
-    };
-  }
-
-  const openaiKey = Deno.env.get('OPENAI_API_KEY');
-  if (openaiKey) {
-    return {
-      url: 'https://api.openai.com/v1/chat/completions',
-      apiKey: openaiKey,
-      model: requestedModel ?? AI_MODELS.ANALYSIS_AND_CHAT,
-    };
-  }
-
-  throw new Error(
-    'No AI API key configured. Set GEMINI_API_KEY (free), GROQ_API_KEY (free), OPENROUTER_API_KEY (free), or OPENAI_API_KEY in Supabase Edge Function secrets.'
-  );
-}
-
 function stripJsonFences(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.startsWith('```')) {
     return trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
   }
   return trimmed;
+}
+
+async function callGeminiNative(params: {
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  temperature: number;
+}): Promise<{ rawText: string; tokensIn: number; tokensOut: number; model: string }> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${params.model}:generateContent?key=${params.apiKey}`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: params.systemPrompt }] },
+      contents: [{ role: 'user', parts: [{ text: params.userPrompt }] }],
+      generationConfig: {
+        temperature: params.temperature,
+        responseMimeType: 'application/json',
+      },
+    }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text();
+    throw new Error(`Gemini API error (${res.status}): ${errBody.slice(0, 200)}`);
+  }
+
+  const json = await res.json();
+  const rawText = json.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+  const tokensIn = json.usageMetadata?.promptTokenCount ?? 0;
+  const tokensOut = json.usageMetadata?.candidatesTokenCount ?? 0;
+  return { rawText, tokensIn, tokensOut, model: params.model };
+}
+
+async function callOpenAICompatible(params: {
+  url: string;
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  temperature: number;
+}): Promise<{ rawText: string; tokensIn: number; tokensOut: number; model: string }> {
+  const res = await fetch(params.url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${params.apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: params.model,
+      temperature: params.temperature,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: params.systemPrompt },
+        { role: 'user', content: params.userPrompt },
+      ],
+    }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text();
+    throw new Error(`AI API error (${res.status}): ${errBody.slice(0, 200)}`);
+  }
+
+  const json = await res.json();
+  return {
+    rawText: json.choices?.[0]?.message?.content ?? '',
+    tokensIn: json.usage?.prompt_tokens ?? 0,
+    tokensOut: json.usage?.completion_tokens ?? 0,
+    model: params.model,
+  };
+}
+
+async function invokeConfiguredModel(params: {
+  requestedModel?: string;
+  systemPrompt: string;
+  userPrompt: string;
+  temperature: number;
+}) {
+  const isRewrite = params.requestedModel === AI_MODELS.REWRITE;
+  const geminiKey = Deno.env.get('GEMINI_API_KEY');
+  const groqKey = Deno.env.get('GROQ_API_KEY');
+  const openRouterKey = Deno.env.get('OPENROUTER_API_KEY');
+  const openaiKey = Deno.env.get('OPENAI_API_KEY');
+
+  if (geminiKey) {
+    try {
+      return await callGeminiNative({
+        apiKey: geminiKey,
+        model: isRewrite ? 'gemini-2.5-flash-lite' : 'gemini-2.5-flash',
+        systemPrompt: params.systemPrompt,
+        userPrompt: params.userPrompt,
+        temperature: params.temperature,
+      });
+    } catch (err) {
+      if (!groqKey) throw err;
+      // Fallback to Groq if Gemini fails or hits quota
+    }
+  }
+
+  if (groqKey) {
+    return await callOpenAICompatible({
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: groqKey,
+      model: isRewrite ? 'llama-3.1-8b-instant' : 'llama-3.3-70b-versatile',
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.userPrompt,
+      temperature: params.temperature,
+    });
+  }
+
+  if (openRouterKey) {
+    return await callOpenAICompatible({
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: openRouterKey,
+      model: 'meta-llama/llama-3.3-70b-instruct:free',
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.userPrompt,
+      temperature: params.temperature,
+    });
+  }
+
+  if (openaiKey) {
+    return await callOpenAICompatible({
+      url: 'https://api.openai.com/v1/chat/completions',
+      apiKey: openaiKey,
+      model: params.requestedModel ?? AI_MODELS.ANALYSIS_AND_CHAT,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.userPrompt,
+      temperature: params.temperature,
+    });
+  }
+
+  throw new Error(
+    'No AI API key configured. Set GEMINI_API_KEY, GROQ_API_KEY, OPENROUTER_API_KEY, or OPENAI_API_KEY.'
+  );
 }
 
 export async function callOpenAIJson<T>(params: {
@@ -96,7 +182,6 @@ export async function callOpenAIJson<T>(params: {
   schema: z.ZodType<T>;
   temperature?: number;
 }): Promise<{ data: T; tokensIn: number; tokensOut: number; model: string }> {
-  const provider = resolveProvider(params.model);
   const fullSystem = `${UNIVERSAL_AI_RULES}\n\n${params.systemPrompt}`;
 
   let totalIn = 0;
@@ -104,46 +189,26 @@ export async function callOpenAIJson<T>(params: {
   let lastError = 'Unknown AI error';
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    const messages = [
-      { role: 'system', content: fullSystem },
-      {
-        role: 'user',
-        content:
-          attempt === 0
-            ? params.userPrompt
-            : `${params.userPrompt}\n\nIMPORTANT: Your previous output failed JSON schema validation (${lastError}). Return strictly valid JSON matching the schema.`,
-      },
-    ];
+    const promptText =
+      attempt === 0
+        ? params.userPrompt
+        : `${params.userPrompt}\n\nIMPORTANT: Your previous output failed JSON schema validation (${lastError}). Return strictly valid JSON matching the schema.`;
 
-    const res = await fetch(provider.url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${provider.apiKey}`,
-        'Content-Type': 'application/json',
-        ...(provider.extraHeaders ?? {}),
-      },
-      body: JSON.stringify({
-        model: provider.model,
-        temperature: params.temperature ?? 0.3,
-        response_format: { type: 'json_object' },
-        messages,
-      }),
+    const res = await invokeConfiguredModel({
+      requestedModel: params.model,
+      systemPrompt: fullSystem,
+      userPrompt: promptText,
+      temperature: params.temperature ?? 0.3,
     });
 
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(`AI API error (${res.status}): ${errBody.slice(0, 200)}`);
-    }
+    totalIn += res.tokensIn;
+    totalOut += res.tokensOut;
 
-    const json = await res.json();
-    totalIn += json.usage?.prompt_tokens ?? 0;
-    totalOut += json.usage?.completion_tokens ?? 0;
-
-    const rawContent = stripJsonFences(json.choices?.[0]?.message?.content ?? '');
+    const rawContent = stripJsonFences(res.rawText);
     try {
       const parsed = JSON.parse(rawContent);
       const validated = params.schema.parse(parsed);
-      return { data: validated, tokensIn: totalIn, tokensOut: totalOut, model: provider.model };
+      return { data: validated, tokensIn: totalIn, tokensOut: totalOut, model: res.model };
     } catch (e) {
       lastError = e instanceof Error ? e.message : String(e);
     }
