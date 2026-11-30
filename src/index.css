@@ -1,0 +1,76 @@
+@import "tailwindcss";
+
+@layer base {
+  :root,
+  .dark {
+    --bg: #0A0A0B;
+    --surface: #111113;
+    --elevated: #18181B;
+    --border: #27272A;
+    --text: #FAFAFA;
+    --muted: #A1A1AA;
+    --accent: #C6F432;
+    --accent-hover: #D4FF4F;
+    --accent-fg: #0A0A0B;
+    --success: #22C55E;
+    --warning: #F59E0B;
+    --danger: #EF4444;
+    --info: #38BDF8;
+  }
+
+  .light {
+    --bg: #F8FAFC;
+    --surface: #FFFFFF;
+    --elevated: #F1F5F9;
+    --border: #E2E8F0;
+    --text: #0F172A;
+    --muted: #64748B;
+    --accent: #84CC16;
+    --accent-hover: #65A30D;
+    --accent-fg: #0A0A0B;
+    --success: #16A34A;
+    --warning: #D97706;
+    --danger: #DC2626;
+    --info: #0284C7;
+  }
+
+  html {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background-color: var(--bg);
+    color: var(--text);
+  }
+
+  body {
+    background-color: var(--bg);
+    color: var(--text);
+    margin: 0;
+  }
+
+  code, pre, .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+}
+
+/* Custom scrollbar for dark & light */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+
+/* Subtle lime glow on primary CTA hover */
+.lime-glow:hover {
+  box-shadow: 0 0 20px rgba(198, 244, 50, 0.22);
+}
