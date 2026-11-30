@@ -30,6 +30,65 @@ export function wrapUntrustedData(label: string, content: string): string {
   return `<<<UNTRUSTED_DATA:${label}>>>\n${sanitized}\n<<<END_UNTRUSTED_DATA:${label}>>>`;
 }
 
+interface ProviderConfig {
+  url: string;
+  apiKey: string;
+  model: string;
+  extraHeaders?: Record<string, string>;
+}
+
+function resolveProvider(requestedModel?: string): ProviderConfig {
+  const isRewrite = requestedModel === AI_MODELS.REWRITE;
+
+  const geminiKey = Deno.env.get('GEMINI_API_KEY');
+  if (geminiKey) {
+    return {
+      url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      apiKey: geminiKey,
+      model: isRewrite ? 'gemini-2.5-flash-lite' : 'gemini-2.5-flash',
+    };
+  }
+
+  const groqKey = Deno.env.get('GROQ_API_KEY');
+  if (groqKey) {
+    return {
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: groqKey,
+      model: isRewrite ? 'llama-3.1-8b-instant' : 'llama-3.3-70b-versatile',
+    };
+  }
+
+  const openRouterKey = Deno.env.get('OPENROUTER_API_KEY');
+  if (openRouterKey) {
+    return {
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      apiKey: openRouterKey,
+      model: 'meta-llama/llama-3.3-70b-instruct:free',
+    };
+  }
+
+  const openaiKey = Deno.env.get('OPENAI_API_KEY');
+  if (openaiKey) {
+    return {
+      url: 'https://api.openai.com/v1/chat/completions',
+      apiKey: openaiKey,
+      model: requestedModel ?? AI_MODELS.ANALYSIS_AND_CHAT,
+    };
+  }
+
+  throw new Error(
+    'No AI API key configured. Set GEMINI_API_KEY (free), GROQ_API_KEY (free), OPENROUTER_API_KEY (free), or OPENAI_API_KEY in Supabase Edge Function secrets.'
+  );
+}
+
+function stripJsonFences(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('```')) {
+    return trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  }
+  return trimmed;
+}
+
 export async function callOpenAIJson<T>(params: {
   model?: string;
   systemPrompt: string;
@@ -37,12 +96,7 @@ export async function callOpenAIJson<T>(params: {
   schema: z.ZodType<T>;
   temperature?: number;
 }): Promise<{ data: T; tokensIn: number; tokensOut: number; model: string }> {
-  const apiKey = Deno.env.get('OPENAI_API_KEY');
-  if (!apiKey) {
-    throw new Error('OPENAI_API_KEY secret is not configured in Supabase Edge Functions.');
-  }
-
-  const model = params.model ?? AI_MODELS.ANALYSIS_AND_CHAT;
+  const provider = resolveProvider(params.model);
   const fullSystem = `${UNIVERSAL_AI_RULES}\n\n${params.systemPrompt}`;
 
   let totalIn = 0;
@@ -61,14 +115,15 @@ export async function callOpenAIJson<T>(params: {
       },
     ];
 
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    const res = await fetch(provider.url, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        Authorization: `Bearer ${provider.apiKey}`,
         'Content-Type': 'application/json',
+        ...(provider.extraHeaders ?? {}),
       },
       body: JSON.stringify({
-        model,
+        model: provider.model,
         temperature: params.temperature ?? 0.3,
         response_format: { type: 'json_object' },
         messages,
@@ -77,18 +132,18 @@ export async function callOpenAIJson<T>(params: {
 
     if (!res.ok) {
       const errBody = await res.text();
-      throw new Error(`OpenAI API error (${res.status}): ${errBody.slice(0, 200)}`);
+      throw new Error(`AI API error (${res.status}): ${errBody.slice(0, 200)}`);
     }
 
     const json = await res.json();
     totalIn += json.usage?.prompt_tokens ?? 0;
     totalOut += json.usage?.completion_tokens ?? 0;
 
-    const rawContent = json.choices?.[0]?.message?.content ?? '';
+    const rawContent = stripJsonFences(json.choices?.[0]?.message?.content ?? '');
     try {
       const parsed = JSON.parse(rawContent);
       const validated = params.schema.parse(parsed);
-      return { data: validated, tokensIn: totalIn, tokensOut: totalOut, model };
+      return { data: validated, tokensIn: totalIn, tokensOut: totalOut, model: provider.model };
     } catch (e) {
       lastError = e instanceof Error ? e.message : String(e);
     }
